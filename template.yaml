@@ -1,0 +1,104 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Product announcement API — API Gateway + Lambda + RDS
+
+Globals:
+  Function:
+    Runtime: nodejs18.x
+    Timeout: 10            # seconds — Lambda hard-kills after this
+    MemorySize: 256        # MB — more memory = more CPU too
+    Environment:
+      Variables:
+        DB_HOST:     !GetAtt ProductDB.Endpoint.Address
+        DB_PORT:     5432
+        DB_NAME:     products
+        DB_USER:     apiuser
+        # In production, use AWS Secrets Manager instead of plain env vars
+        DB_PASSWORD: !Ref DBPassword
+
+Parameters:
+  DBPassword:
+    Type: String
+    NoEcho: true           # hides value in CloudFormation console
+
+Resources:
+
+  # ── API Gateway ───────────────────────────────────────────────
+  ProductApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      # Throttling — protects Lambda AND RDS from being overwhelmed
+      # Even Lambda has limits (default 1000 concurrent per region)
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          ThrottlingBurstLimit: 2000   # max concurrent requests in a burst
+          ThrottlingRateLimit:  1000   # steady-state requests/second
+
+  # ── Lambda function ───────────────────────────────────────────
+  GetProductFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/getProduct/
+      Handler: index.handler
+      VpcConfig:
+        # Lambda must be in the same VPC as RDS to reach it
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+      Events:
+        GetProduct:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ProductApi
+            Path: /product/{id}
+            Method: GET
+
+  # Concurrency setting — this is where burst handling lives
+  # ReservedConcurrentExecutions: 500
+  # Uncomment to cap Lambda at 500 concurrent to protect RDS connection limits
+  # (RDS has a max_connections ceiling — too many Lambda instances = connection exhaustion)
+
+  # ── RDS (PostgreSQL) ──────────────────────────────────────────
+  ProductDB:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceClass:    db.t3.medium
+      Engine:             postgres
+      EngineVersion:      '15.3'
+      DBName:             products
+      MasterUsername:     apiuser
+      MasterUserPassword: !Ref DBPassword
+      AllocatedStorage:   '20'
+      MultiAZ:            true       # failover for high availability
+      StorageEncrypted:   true
+      VPCSecurityGroups:
+        - !Ref RDSSecurityGroup
+      DBSubnetGroupName:  !Ref DBSubnetGroup
+
+  # ── Networking ────────────────────────────────────────────────
+  # Lambda → RDS: Lambda security group allowed on RDS port 5432
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Lambda outbound to RDS
+      VpcId: !Ref VPC
+
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: RDS accepts from Lambda only
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort:   5432
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+
+Outputs:
+  ApiEndpoint:
+    Description: "Invoke URL — share this with clients"
+    Value: !Sub "https://${ProductApi}.execute-api.${AWS::Region}.amazonaws.com/prod/product/{id}"

@@ -1,0 +1,94 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: "Product announcement API \u2014 API Gateway + Lambda + RDS"
+Globals:
+  Function:
+    Runtime: nodejs18.x
+    Timeout: 10
+    MemorySize: 256
+    Environment:
+      Variables:
+        DB_HOST:
+          Fn::GetAtt:
+          - ProductDB
+          - Endpoint.Address
+        DB_PORT: 5432
+        DB_NAME: products
+        DB_USER: apiuser
+        DB_PASSWORD:
+          Ref: DBPassword
+Parameters:
+  DBPassword:
+    Type: String
+    NoEcho: true
+Resources:
+  ProductApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      MethodSettings:
+      - ResourcePath: /*
+        HttpMethod: '*'
+        ThrottlingBurstLimit: 2000
+        ThrottlingRateLimit: 1000
+  GetProductFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: GetProductFunction
+      Handler: index.handler
+      VpcConfig:
+        SubnetIds:
+        - Ref: PrivateSubnet1
+        - Ref: PrivateSubnet2
+        SecurityGroupIds:
+        - Ref: LambdaSecurityGroup
+      Events:
+        GetProduct:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: ProductApi
+            Path: /product/{id}
+            Method: GET
+    Metadata:
+      SamResourceId: GetProductFunction
+  ProductDB:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceClass: db.t3.medium
+      Engine: postgres
+      EngineVersion: '15.3'
+      DBName: products
+      MasterUsername: apiuser
+      MasterUserPassword:
+        Ref: DBPassword
+      AllocatedStorage: '20'
+      MultiAZ: true
+      StorageEncrypted: true
+      VPCSecurityGroups:
+      - Ref: RDSSecurityGroup
+      DBSubnetGroupName:
+        Ref: DBSubnetGroup
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Lambda outbound to RDS
+      VpcId:
+        Ref: VPC
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: RDS accepts from Lambda only
+      VpcId:
+        Ref: VPC
+      SecurityGroupIngress:
+      - IpProtocol: tcp
+        FromPort: 5432
+        ToPort: 5432
+        SourceSecurityGroupId:
+          Ref: LambdaSecurityGroup
+Outputs:
+  ApiEndpoint:
+    Description: "Invoke URL \u2014 share this with clients"
+    Value:
+      Fn::Sub: https://${ProductApi}.execute-api.${AWS::Region}.amazonaws.com/prod/product/{id}
